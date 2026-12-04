@@ -1,60 +1,72 @@
-﻿using CounterStrikeSharp.API;
+using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
-using CounterStrikeSharp.API.Core.Attributes.Registration;
 using CounterStrikeSharp.API.Core.Capabilities;
-using CounterStrikeSharp.API.Modules.Commands;
 using CounterStrikeSharp.API.Modules.Entities;
-using CounterStrikeSharp.API.Modules.Menu;
 using System.Text.Json.Serialization;
-using static CounterStrikeSharp.API.Core.Listeners;
-
 
 namespace PlayerSettings;
 
 public class PluginConfig : BasePluginConfig
 {
-    [JsonPropertyName("DatabaseParams")] public DatabaseParams DatabaseParams { get; set; } = new DatabaseParams();
-
+    [JsonPropertyName("DatabaseParams")]
+    public DatabaseParams DatabaseParams { get; set; } = new();
 }
+
 public class PlayerSettingsCore : BasePlugin, IPluginConfig<PluginConfig>
 {
-    internal static PlayerSettingsCore plugin;
-    public PluginConfig Config { get; set; }
+    private SettingsApi? _api;
+    private static readonly PluginCapability<ISettingsApi?> Capability = new("settings:nfcore");
+    private const string ProviderKey = "PlayerSettings.settings:nfcore.registered";
 
-    public void OnConfigParsed(PluginConfig config)
-    {
-        plugin = this;
-        Config = config;
-        Storage.Init();
-    }
+    public PluginConfig Config { get; set; } = new();
+    public void OnConfigParsed(PluginConfig config) => Config = config;
 
     public override string ModuleName => "PlayerSettings [Core]";
-    public override string ModuleVersion => "0.9.4";
+    public override string ModuleVersion => "0.9.4-perf.1";
     public override string ModuleAuthor => "Nick Fox";
     public override string ModuleDescription => "One storage for player's settings (aka ClientCookies)";
 
-    private ISettingsApi? _api;
-    private readonly PluginCapability<ISettingsApi?> _pluginCapability = new("settings:nfcore");
     public override void Load(bool hotReload)
     {
-        _api = new SettingsApi();
-        Capabilities.RegisterPluginCapability(_pluginCapability, () => _api);
-        RegisterListener<Listeners.OnClientAuthorized>(OnClientAuthorized);
+        var api = new SettingsApi(new Storage(Config.DatabaseParams, ModuleDirectory, Logger), Logger,
+            Server.NextFrame, slot => Utilities.GetPlayerFromSlot(slot) is { IsValid: true } player ? player : null);
+        _api = api;
+        api.Activate();
 
-        if (hotReload)
-            foreach (var player in Utilities.GetPlayers())
-                OnClientAuthorized(player.Slot, player.AuthorizedSteamID);
+        // CSS 1.0.365 keeps capability suppliers and returns the first one.
+        if (AppDomain.CurrentDomain.GetData(ProviderKey) is null)
+        {
+            Capabilities.RegisterPluginCapability(Capability, SettingsApi.GetActive);
+            AppDomain.CurrentDomain.SetData(ProviderKey, true);
+        }
+
+        RegisterListener<Listeners.OnClientAuthorized>(OnClientAuthorized);
+        RegisterListener<Listeners.OnClientDisconnect>(api.Disconnect);
+        if (!hotReload)
+            return;
+
+        foreach (var player in Utilities.GetPlayers())
+        {
+            if (IsHuman(player) && player.AuthorizedSteamID is { } steamId)
+                api.Authorize(player, steamId.SteamId64);
+        }
     }
 
     public override void Unload(bool hotReload)
     {
-        Storage.Close();
+        _api?.Stop(hotReload);
+        _api = null;
     }
 
-    private void OnClientAuthorized(int slot, SteamID steamID)
+    private void OnClientAuthorized(int slot, SteamID steamId)
     {
-        ((SettingsApi)_api).LoadOnConnect(Utilities.GetPlayerFromSlot(slot));
+        var player = Utilities.GetPlayerFromSlot(slot);
+        if (IsHuman(player))
+            _api?.Authorize(player!, steamId.SteamId64);
     }
+
+    private static bool IsHuman(CCSPlayerController? player) =>
+        player is { IsValid: true, IsBot: false, IsHLTV: false };
 }
 
 public struct DatabaseParams
@@ -74,8 +86,6 @@ public struct DatabaseParams
         Table = "settings_";
     }
 
-    public bool IsLocal()
-    {
-        return (Host == "127.0.0.1:3306" && Name == "" && User == "" && Password == "") || Host == "";
-    }
+    public bool IsLocal() =>
+        (Host == "127.0.0.1:3306" && Name == "" && User == "" && Password == "") || Host == "";
 }

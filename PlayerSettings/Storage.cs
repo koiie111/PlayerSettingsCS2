@@ -1,100 +1,259 @@
-﻿using AnyBaseLib;
-using CounterStrikeSharp.API.Core;
-using CounterStrikeSharp.API.Modules.Entities;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Net.WebSockets;
-using System.Runtime.CompilerServices;
-using System.Text;
-using System.Threading.Tasks;
+using AnyBaseLib;
+using Microsoft.Extensions.Logging;
+using System.Data;
+using System.Data.Common;
+using System.Globalization;
+using System.Threading.Channels;
 
-namespace PlayerSettings
+namespace PlayerSettings;
+
+internal sealed class Storage
 {
-    internal static class Storage
+    private readonly Channel<Action<DbConnection?>> _commands = Channel.CreateUnbounded<Action<DbConnection?>>(
+        new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+    private readonly DatabaseParams _config;
+    private readonly string _moduleDirectory;
+    private readonly ILogger _logger;
+    private readonly string _users;
+    private readonly string _values;
+
+    internal Storage(DatabaseParams config, string moduleDirectory, ILogger logger)
     {
-        private static IAnyBase db;
-        private static string table;
+        _config = config;
+        _moduleDirectory = moduleDirectory;
+        _logger = logger;
+        _users = Quote(config.Table + "users");
+        _values = Quote(config.Table + "values");
 
-        public static void Init()
+        // A new CSS AssemblyLoadContext must wait for writes accepted by the retiring instance.
+        var domain = AppDomain.CurrentDomain;
+        var key = "PlayerSettings.storage:" + moduleDirectory;
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task previous;
+        lock (domain)
         {
-            table = PlayerSettingsCore.plugin.Config.DatabaseParams.Table;
-            var is_sqlite = PlayerSettingsCore.plugin.Config.DatabaseParams.IsLocal();
-            if (is_sqlite)
-            {
-                db = CAnyBase.Base("sqlite");
-                db.Set(AnyBaseLib.Bases.CommitMode.AutoCommit, Path.Combine(PlayerSettingsCore.plugin.ModuleDirectory, "settings"));
-            }
-            else
-            {
-                db = CAnyBase.Base("mysql");
-                db.Set(AnyBaseLib.Bases.CommitMode.AutoCommit, PlayerSettingsCore.plugin.Config.DatabaseParams.Name, PlayerSettingsCore.plugin.Config.DatabaseParams.Host, PlayerSettingsCore.plugin.Config.DatabaseParams.User, PlayerSettingsCore.plugin.Config.DatabaseParams.Password);
-            }
-
-            db.Init();
-            db.QueryAsync($"CREATE TABLE IF NOT EXISTS `{table}users` (`id` INTEGER PRIMARY KEY AUTO_INCREMENT, `steam` VARCHAR(255) NOT NULL)", null, (_) =>
-            {
-                db.QueryAsync($"CREATE TABLE IF NOT EXISTS `{table}values` (`user_id` INT, `param` VARCHAR(255) NOT NULL, `value` VARCHAR(255) NOT NULL)", null, (_) =>
-                {
-                    if (!is_sqlite) Migrate.Init(db);
-                }, true);
-            },true);
-
-            
+            previous = domain.GetData(key) as Task ?? Task.CompletedTask;
+            domain.SetData(key, finished.Task);
         }
 
-        public static void GetUserIdAsync(CCSPlayerController player, Action<int> callback)
+        Completion = Task.Run(async () =>
         {
-            var steamid = player.SteamID;
-            db.QueryAsync("SELECT `id` FROM `" + table + "users` WHERE `steam` = '{ARG}'", new List<string>([steamid.ToString()]), (data) =>
+            try
             {
-                if (data.Count > 0)
+                await previous.ConfigureAwait(false);
+                await Run().ConfigureAwait(false);
+            }
+            finally
+            {
+                lock (domain)
                 {
-                    callback(int.Parse(data[0][0]));
+                    finished.SetResult();
+                    if (ReferenceEquals(domain.GetData(key), finished.Task))
+                        domain.SetData(key, null);
                 }
-                else                
-                    db.QueryAsync("INSERT INTO `" + table + "users` (`steam`) VALUES ('{ARG}'); SELECT `id` FROM `" + table + "users` WHERE `steam` = '{ARG}'", new List<string>([steamid.ToString(), steamid.ToString()]), (data) => callback(int.Parse(data[0][0])));
-            });
-            
-        }
-
-        internal static void LoadSettings(int userid, Action<List<List<string>>> action)
-        {
-            db.QueryAsync("SELECT `param`, `value` FROM `" + table + "values` WHERE `user_id` = {ARG}", new List<string>([userid.ToString()]), action);
-        }
-
-        
-        /*
-        public static string GetUserSettingValue(int userid, string param, string default_value)
-        {
-            var res = db.Query("SELECT `value` FROM `settings_values` WHERE `user_id` = {ARG} AND `param` = '{ARG}'", new List<string>([userid.ToString(), param]));
-            if (res.Count == 0)
-            {
-                db.Query("INSERT INTO `settings_values` (`user_id`, `param`, `value`) VALUES ({ARG}, '{ARG}', '{ARG}')", new List<string>([userid.ToString(), param, default_value]), true);
-                return default_value;
             }
-            return res[0][0];
-        }*/
-
-        public static void SetUserSettingValue(int userid, string param, string value)
-        {
-            db.QueryAsync("SELECT `value` FROM `" + table + "values` WHERE `user_id` = {ARG} AND `param` = '{ARG}'", new List<string>([userid.ToString(), param]), (data) => SetUserSettingValuePost(userid, param, value, data.Count));
-        }
-
-        private static void SetUserSettingValuePost(int userid, string param, string value, int co)
-        {
-            if (co == 0)
-                db.QueryAsync("INSERT INTO `" + table + "values` (`user_id`, `param`, `value`) VALUES ({ARG}, '{ARG}', '{ARG}')", new List<string>([userid.ToString(), param, value]), null, true);
-            else
-                db.QueryAsync("UPDATE `" + table + "values` SET `value` = '{ARG}' WHERE `user_id` = {ARG} AND `param` = '{ARG}'", new List<string>([value, userid.ToString(), param]), null, true);
-        }
-
-        public static void Close()
-        {
-            if(db != null)
-                db.Close();
-        }
-        
+        });
     }
 
+    internal Task Completion { get; }
+    internal void Stop() => _commands.Writer.TryComplete();
+
+    internal void Load(ulong steamId, Action<Dictionary<string, string>?> completed)
+    {
+        _commands.Writer.TryWrite(connection =>
+        {
+            Dictionary<string, string>? values = null;
+            try
+            {
+                if (connection is null)
+                    return;
+
+                var userId = FindOrCreateUser(connection, steamId);
+                using var command = Command(connection,
+                    $"SELECT `param`, `value` FROM {_values} WHERE `user_id` = @id", ("@id", userId));
+                using var rows = command.ExecuteReader();
+                var loaded = new Dictionary<string, string>(StringComparer.Ordinal);
+                while (rows.Read())
+                    loaded[rows.GetString(0)] = rows.GetString(1);
+                values = loaded;
+            }
+            finally
+            {
+                completed(values);
+            }
+        });
+    }
+
+    internal void Save(ulong steamId, string key, string value)
+    {
+        _commands.Writer.TryWrite(connection =>
+        {
+            if (connection is null)
+                return;
+
+            var userId = FindOrCreateUser(connection, steamId);
+            using var update = Command(connection,
+                $"UPDATE {_values} SET `value` = @value WHERE `user_id` = @id AND `param` = @key",
+                ("@id", userId), ("@key", key), ("@value", value ?? ""));
+            if (update.ExecuteNonQuery() != 0)
+                return;
+
+            using var insert = Command(connection,
+                $"INSERT INTO {_values} (`user_id`, `param`, `value`) " +
+                $"SELECT @id, @key, @value WHERE NOT EXISTS (SELECT 1 FROM {_values} WHERE `user_id` = @id AND `param` = @key)",
+                ("@id", userId), ("@key", key), ("@value", value ?? ""));
+            insert.ExecuteNonQuery();
+        });
+    }
+
+    private async Task Run()
+    {
+        DbConnection? connection = null;
+        try
+        {
+            connection = TryOpenAndPrepare();
+            await foreach (var command in _commands.Reader.ReadAllAsync().ConfigureAwait(false))
+            {
+                try
+                {
+                    connection ??= TryOpenAndPrepare();
+                    command(connection);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "PlayerSettings storage operation failed");
+                    // Reopen on the next operation after a broken connection or failed initialization.
+                    if (connection is not null && connection.State != ConnectionState.Open)
+                    {
+                        connection.Dispose();
+                        connection = null;
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "PlayerSettings storage worker failed");
+        }
+        finally
+        {
+            try
+            {
+                connection?.Dispose();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "PlayerSettings could not close the storage connection");
+            }
+        }
+    }
+
+    private DbConnection? TryOpenAndPrepare()
+    {
+        try
+        {
+            return OpenAndPrepare();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "PlayerSettings database initialization failed");
+            return null;
+        }
+    }
+
+    private DbConnection OpenAndPrepare()
+    {
+        var local = _config.IsLocal();
+        var sqlitePath = Path.Combine(_moduleDirectory, "settings");
+        var connection = Open(_config, sqlitePath, local);
+        try
+        {
+            var identity = local ? "AUTOINCREMENT" : "AUTO_INCREMENT";
+            var engine = local ? "" : " ENGINE=InnoDB";
+            Execute(connection, $"CREATE TABLE IF NOT EXISTS {_users} (`id` INTEGER PRIMARY KEY {identity}, `steam` VARCHAR(255) NOT NULL){engine}");
+            Execute(connection, $"CREATE TABLE IF NOT EXISTS {_values} (`user_id` INT, `param` VARCHAR(255) NOT NULL, `value` VARCHAR(255) NOT NULL){engine}");
+            if (local)
+            {
+                var index = Quote(_config.Table + "users_steam");
+                Execute(connection, $"CREATE INDEX IF NOT EXISTS {index} ON {_users} (`steam`)");
+                var valuesIndex = Quote(_config.Table + "values_user_param");
+                Execute(connection, $"CREATE INDEX IF NOT EXISTS {valuesIndex} ON {_values} (`user_id`, `param`)");
+            }
+            else if (File.Exists(sqlitePath + ".sqlite"))
+            {
+                using var count = Command(connection, $"SELECT COUNT(*) FROM {_users}");
+                if (Convert.ToInt64(count.ExecuteScalar(), CultureInfo.InvariantCulture) == 0)
+                {
+                    using var source = Open(_config, sqlitePath, local: true);
+                    Migrate.Copy(source, connection, _config.Table + "users", _config.Table + "values");
+                }
+            }
+
+            return connection;
+        }
+        catch
+        {
+            connection.Dispose();
+            throw;
+        }
+    }
+
+    private long FindOrCreateUser(DbConnection connection, ulong steamId)
+    {
+        var steam = steamId.ToString(CultureInfo.InvariantCulture);
+        using var select = Command(connection,
+            $"SELECT `id` FROM {_users} WHERE `steam` = @steam ORDER BY `id` LIMIT 1", ("@steam", steam));
+        var existing = select.ExecuteScalar();
+        if (existing is not null)
+            return Convert.ToInt64(existing, CultureInfo.InvariantCulture);
+
+        using var insert = Command(connection, $"INSERT INTO {_users} (`steam`) VALUES (@steam)", ("@steam", steam));
+        insert.ExecuteNonQuery();
+        return Convert.ToInt64(select.ExecuteScalar() ?? throw new InvalidOperationException("User insert returned no ID"),
+            CultureInfo.InvariantCulture);
+    }
+
+    private static DbConnection Open(DatabaseParams config, string sqlitePath, bool local)
+    {
+        var driver = CAnyBase.Base(local ? "sqlite" : "mysql");
+        if (local)
+            driver.Set(AnyBaseLib.Bases.CommitMode.AutoCommit, sqlitePath);
+        else
+            driver.Set(AnyBaseLib.Bases.CommitMode.AutoCommit, config.Name, config.Host, config.User, config.Password);
+
+        var connection = driver.GetConn();
+        try
+        {
+            if (!driver.Init())
+                throw new InvalidOperationException("Could not initialize PlayerSettings database");
+            return connection;
+        }
+        catch
+        {
+            connection.Dispose();
+            throw;
+        }
+    }
+
+    internal static DbCommand Command(DbConnection connection, string sql, params (string Name, object Value)[] parameters)
+    {
+        var command = connection.CreateCommand();
+        command.CommandText = sql;
+        foreach (var (name, value) in parameters)
+        {
+            var parameter = command.CreateParameter();
+            parameter.ParameterName = name;
+            parameter.Value = value;
+            command.Parameters.Add(parameter);
+        }
+        return command;
+    }
+
+    private static void Execute(DbConnection connection, string sql)
+    {
+        using var command = Command(connection, sql);
+        command.ExecuteNonQuery();
+    }
+
+    internal static string Quote(string identifier) => "`" + identifier.Replace("`", "``") + "`";
 }
