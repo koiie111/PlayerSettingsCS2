@@ -22,12 +22,17 @@ public class PlayerSettingsCore : BasePlugin, IPluginConfig<PluginConfig>
     public void OnConfigParsed(PluginConfig config) => Config = config;
 
     public override string ModuleName => "PlayerSettings [Core]";
-    public override string ModuleVersion => "0.9.4-perf.1";
+    public override string ModuleVersion => "0.9.4-perf.2";
     public override string ModuleAuthor => "Nick Fox";
     public override string ModuleDescription => "One storage for player's settings (aka ClientCookies)";
 
     public override void Load(bool hotReload)
     {
+        // Some CSS versions resolve two paths to the same DLL as distinct plugins.
+        // A second live worker would wait indefinitely for the first one to unload.
+        if (SettingsApi.GetActive() is not null)
+            throw new InvalidOperationException("PlayerSettings is already loaded. Reload the existing plugin.");
+
         var api = new SettingsApi(new Storage(Config.DatabaseParams, ModuleDirectory, Logger), Logger,
             Server.NextFrame, slot => Utilities.GetPlayerFromSlot(slot) is { IsValid: true } player ? player : null);
         _api = api;
@@ -42,14 +47,17 @@ public class PlayerSettingsCore : BasePlugin, IPluginConfig<PluginConfig>
 
         RegisterListener<Listeners.OnClientAuthorized>(OnClientAuthorized);
         RegisterListener<Listeners.OnClientDisconnect>(api.Disconnect);
-        if (!hotReload)
-            return;
-
-        foreach (var player in Utilities.GetPlayers())
+        // A manual css_plugins load also passes hotReload=false on a running map.
+        Server.NextFrame(() =>
         {
-            if (IsHuman(player) && player.AuthorizedSteamID is { } steamId)
-                api.Authorize(player, steamId.SteamId64);
-        }
+            if (_api != api)
+                return;
+            foreach (var player in Utilities.GetPlayers())
+            {
+                if (IsHuman(player) && player.AuthorizedSteamID is { } steamId)
+                    api.Authorize(player, steamId.SteamId64);
+            }
+        });
     }
 
     public override void Unload(bool hotReload)

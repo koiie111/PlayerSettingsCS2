@@ -165,6 +165,13 @@ static void TestMySql(string address, string root)
         {
             Execute(target, $"CREATE TABLE {prefix}users (id INT AUTO_INCREMENT PRIMARY KEY, steam VARCHAR(255) NOT NULL) ENGINE=InnoDB");
             Execute(target, $"CREATE TABLE {prefix}values (user_id INT, param VARCHAR(255) NOT NULL, value VARCHAR(255) NOT NULL) ENGINE=InnoDB");
+            Execute(target, $"INSERT INTO {prefix}values VALUES (100,'orphan','keep')");
+            var partial = new Storage(config, directory, NullLogger.Instance);
+            Check(Load(partial, Steam) is null, "partial target rejected");
+            Finish(partial);
+            Check(Convert.ToInt32(Scalar(target, $"SELECT COUNT(*) FROM {prefix}users")) == 0, "orphan value never gains an owner");
+            Check((string?)Scalar(target, $"SELECT value FROM {prefix}values") == "keep", "partial target preserved");
+            Execute(target, $"DELETE FROM {prefix}values WHERE param='orphan'");
             Execute(target, $"CREATE TRIGGER reject_ninth BEFORE INSERT ON {prefix}values FOR EACH ROW " +
                 "BEGIN IF NEW.user_id = 108 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'fixture'; END IF; END");
             var failed = new Storage(config, directory, NullLogger.Instance);
@@ -186,8 +193,33 @@ static void TestMySql(string address, string root)
 
         var restarted = new Storage(config, directory, NullLogger.Instance);
         Check(Load(restarted, Steam)!["choice"] == Literal, "MySQL latest write across restart");
+        if (count == 10)
+        {
+            Execute(target, $"CREATE TRIGGER record_writer BEFORE INSERT ON {prefix}values FOR EACH ROW " +
+                "SET NEW.value = IF(NEW.param = 'writer', CONNECTION_ID(), NEW.value)");
+            restarted.Save(Steam, "writer", "");
+            var writer = long.Parse(Load(restarted, Steam)!["writer"]);
+            Execute(target, $"KILL CONNECTION {writer}");
+            restarted.Save(Steam, "choice", "after idle disconnect");
+            Check(Load(restarted, Steam)!["choice"] == "after idle disconnect", "first write after a broken connection");
+
+            var other = new Storage(config, Path.Combine(root, "other-server"), NullLogger.Instance);
+            for (ulong i = 1; i <= 20; i++)
+            {
+                restarted.Save(Steam + 100 + i, "shared", "one");
+                other.Save(Steam + 100 + i, "shared", "two");
+            }
+            Finish(other);
+        }
         Finish(restarted);
-        Check(Convert.ToInt32(Scalar(target, $"SELECT COUNT(*) FROM {prefix}users")) == Math.Max(1, count), "nonempty target skips migration");
+        Check(Convert.ToInt32(Scalar(target, $"SELECT COUNT(*) FROM {prefix}users")) == Math.Max(1, count) + (count == 10 ? 20 : 0),
+            "nonempty target skips migration and two servers share one user row");
+        if (count == 10)
+            Check(Convert.ToInt32(Scalar(target, $"SELECT COUNT(*) FROM {prefix}values WHERE param='shared'")) == 20,
+                "two servers share one setting row");
+        Check(Convert.ToInt32(Scalar(target, "SELECT COUNT(*) FROM information_schema.statistics " +
+            $"WHERE table_schema=DATABASE() AND ((table_name='{prefix}users' AND index_name='ps_steam') " +
+            $"OR (table_name='{prefix}values' AND index_name='ps_user_param'))")) == 3, "MySQL lookup indexes");
     }
 }
 

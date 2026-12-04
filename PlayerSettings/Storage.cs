@@ -9,7 +9,8 @@ namespace PlayerSettings;
 
 internal sealed class Storage
 {
-    private readonly Channel<Action<DbConnection?>> _commands = Channel.CreateUnbounded<Action<DbConnection?>>(
+    private readonly record struct Operation(Action<DbConnection> Execute, Action? Failed = null);
+    private readonly Channel<Operation> _commands = Channel.CreateUnbounded<Operation>(
         new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
     private readonly DatabaseParams _config;
     private readonly string _moduleDirectory;
@@ -29,6 +30,14 @@ internal sealed class Storage
         var domain = AppDomain.CurrentDomain;
         var key = "PlayerSettings.storage:" + moduleDirectory;
         var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnProcessExit(object? sender, EventArgs args)
+        {
+            Stop();
+            if (!finished.Task.Wait(TimeSpan.FromSeconds(5)))
+                _logger.LogWarning("PlayerSettings still has pending storage work at process exit");
+        }
+
+        domain.ProcessExit += OnProcessExit;
         Task previous;
         lock (domain)
         {
@@ -45,6 +54,7 @@ internal sealed class Storage
             }
             finally
             {
+                domain.ProcessExit -= OnProcessExit;
                 lock (domain)
                 {
                     finished.SetResult();
@@ -60,37 +70,35 @@ internal sealed class Storage
 
     internal void Load(ulong steamId, Action<Dictionary<string, string>?> completed)
     {
-        _commands.Writer.TryWrite(connection =>
+        void Notify(Dictionary<string, string>? values)
         {
-            Dictionary<string, string>? values = null;
             try
-            {
-                if (connection is null)
-                    return;
-
-                var userId = FindOrCreateUser(connection, steamId);
-                using var command = Command(connection,
-                    $"SELECT `param`, `value` FROM {_values} WHERE `user_id` = @id", ("@id", userId));
-                using var rows = command.ExecuteReader();
-                var loaded = new Dictionary<string, string>(StringComparer.Ordinal);
-                while (rows.Read())
-                    loaded[rows.GetString(0)] = rows.GetString(1);
-                values = loaded;
-            }
-            finally
             {
                 completed(values);
             }
-        });
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "PlayerSettings could not schedule the load callback");
+            }
+        }
+
+        _commands.Writer.TryWrite(new Operation(connection =>
+        {
+            var userId = FindOrCreateUser(connection, steamId);
+            using var command = Command(connection,
+                $"SELECT `param`, `value` FROM {_values} WHERE `user_id` = @id", ("@id", userId));
+            using var rows = command.ExecuteReader();
+            var loaded = new Dictionary<string, string>(StringComparer.Ordinal);
+            while (rows.Read())
+                loaded[rows.GetString(0)] = rows.GetString(1);
+            Notify(loaded);
+        }, () => Notify(null)));
     }
 
     internal void Save(ulong steamId, string key, string value)
     {
-        _commands.Writer.TryWrite(connection =>
+        _commands.Writer.TryWrite(new Operation(connection =>
         {
-            if (connection is null)
-                return;
-
             var userId = FindOrCreateUser(connection, steamId);
             using var update = Command(connection,
                 $"UPDATE {_values} SET `value` = @value WHERE `user_id` = @id AND `param` = @key",
@@ -98,12 +106,17 @@ internal sealed class Storage
             if (update.ExecuteNonQuery() != 0)
                 return;
 
-            using var insert = Command(connection,
-                $"INSERT INTO {_values} (`user_id`, `param`, `value`) " +
-                $"SELECT @id, @key, @value WHERE NOT EXISTS (SELECT 1 FROM {_values} WHERE `user_id` = @id AND `param` = @key)",
-                ("@id", userId), ("@key", key), ("@value", value ?? ""));
-            insert.ExecuteNonQuery();
-        });
+            OnInsert(connection, steamId, () =>
+            {
+                if (!_config.IsLocal() && update.ExecuteNonQuery() != 0)
+                    return;
+                using var insert = Command(connection,
+                    $"INSERT INTO {_values} (`user_id`, `param`, `value`) " +
+                    $"SELECT @id, @key, @value WHERE NOT EXISTS (SELECT 1 FROM {_values} WHERE `user_id` = @id AND `param` = @key)",
+                    ("@id", userId), ("@key", key), ("@value", value ?? ""));
+                insert.ExecuteNonQuery();
+            });
+        }));
     }
 
     private async Task Run()
@@ -116,8 +129,21 @@ internal sealed class Storage
             {
                 try
                 {
-                    connection ??= TryOpenAndPrepare();
-                    command(connection);
+                    connection ??= OpenAndPrepare();
+                    try
+                    {
+                        command.Execute(connection);
+                    }
+                    catch (DbException ex) when (connection.State != ConnectionState.Open || ex.IsTransient)
+                    {
+                        // A MySQL session can expire while the queue is idle. Replay this
+                        // idempotent operation before later writes are allowed through.
+                        _logger.LogWarning(ex, "Retrying PlayerSettings operation on a fresh connection");
+                        connection.Dispose();
+                        connection = null;
+                        connection = OpenAndPrepare();
+                        command.Execute(connection);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -128,6 +154,7 @@ internal sealed class Storage
                         connection.Dispose();
                         connection = null;
                     }
+                    command.Failed?.Invoke();
                 }
             }
         }
@@ -179,13 +206,18 @@ internal sealed class Storage
                 var valuesIndex = Quote(_config.Table + "values_user_param");
                 Execute(connection, $"CREATE INDEX IF NOT EXISTS {valuesIndex} ON {_values} (`user_id`, `param`)");
             }
-            else if (File.Exists(sqlitePath + ".sqlite"))
+            else
             {
-                using var count = Command(connection, $"SELECT COUNT(*) FROM {_users}");
-                if (Convert.ToInt64(count.ExecuteScalar(), CultureInfo.InvariantCulture) == 0)
+                EnsureMySqlIndex(connection, _config.Table + "users", "ps_steam", "steam", "`steam`(32)");
+                EnsureMySqlIndex(connection, _config.Table + "values", "ps_user_param", "user_id,param", "`user_id`, `param`(160)");
+                if (File.Exists(sqlitePath + ".sqlite"))
                 {
-                    using var source = Open(_config, sqlitePath, local: true);
-                    Migrate.Copy(source, connection, _config.Table + "users", _config.Table + "values");
+                    using var count = Command(connection, $"SELECT 1 FROM {_users} LIMIT 1");
+                    if (count.ExecuteScalar() is null)
+                    {
+                        using var source = Open(_config, sqlitePath, local: true);
+                        Migrate.Copy(source, connection, _config.Table + "users", _config.Table + "values");
+                    }
                 }
             }
 
@@ -198,6 +230,62 @@ internal sealed class Storage
         }
     }
 
+    private void EnsureMySqlIndex(DbConnection connection, string table, string index, string columns, string definition)
+    {
+        // Recognize an existing index by its leading columns, regardless of its name.
+        using var check = Command(connection,
+            "SELECT GROUP_CONCAT(column_name ORDER BY seq_in_index) FROM information_schema.statistics " +
+            "WHERE table_schema = DATABASE() AND table_name = @table AND index_type = 'BTREE' GROUP BY index_name",
+            ("@table", table));
+        using (var rows = check.ExecuteReader())
+        {
+            while (rows.Read())
+            {
+                if (!rows.IsDBNull(0) && (rows.GetString(0) + ",").StartsWith(columns + ",", StringComparison.OrdinalIgnoreCase))
+                    return;
+            }
+        }
+
+        try
+        {
+            Execute(connection, $"CREATE INDEX {Quote(index)} ON {Quote(table)} ({definition})");
+        }
+        catch (DbException ex) when (connection.State == ConnectionState.Open)
+        {
+            // Existing installations can have a DML-only account, or another server
+            // may have just created the same index. Settings remain usable in either case.
+            _logger.LogWarning(ex, "Could not create PlayerSettings index {Index} on {Table}", index, table);
+        }
+    }
+
+    private void OnInsert(DbConnection connection, ulong steamId, Action insert)
+    {
+        if (_config.IsLocal())
+        {
+            insert();
+            return;
+        }
+
+        // Older schemas allow duplicate users and keys. Serialize only first inserts
+        // across game servers without requiring a destructive uniqueness migration.
+        var name = "PlayerSettings:" + steamId.ToString(CultureInfo.InvariantCulture);
+        using var acquire = Command(connection, "SELECT GET_LOCK(@name, 5)", ("@name", name));
+        if (Convert.ToInt32(acquire.ExecuteScalar(), CultureInfo.InvariantCulture) != 1)
+            throw new TimeoutException("Timed out creating a PlayerSettings row");
+        try
+        {
+            insert();
+        }
+        finally
+        {
+            if (connection.State == ConnectionState.Open)
+            {
+                using var release = Command(connection, "SELECT RELEASE_LOCK(@name)", ("@name", name));
+                release.ExecuteScalar();
+            }
+        }
+    }
+
     private long FindOrCreateUser(DbConnection connection, ulong steamId)
     {
         var steam = steamId.ToString(CultureInfo.InvariantCulture);
@@ -207,8 +295,13 @@ internal sealed class Storage
         if (existing is not null)
             return Convert.ToInt64(existing, CultureInfo.InvariantCulture);
 
-        using var insert = Command(connection, $"INSERT INTO {_users} (`steam`) VALUES (@steam)", ("@steam", steam));
-        insert.ExecuteNonQuery();
+        OnInsert(connection, steamId, () =>
+        {
+            if (!_config.IsLocal() && select.ExecuteScalar() is not null)
+                return;
+            using var insert = Command(connection, $"INSERT INTO {_users} (`steam`) VALUES (@steam)", ("@steam", steam));
+            insert.ExecuteNonQuery();
+        });
         return Convert.ToInt64(select.ExecuteScalar() ?? throw new InvalidOperationException("User insert returned no ID"),
             CultureInfo.InvariantCulture);
     }

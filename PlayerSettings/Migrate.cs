@@ -13,7 +13,9 @@ internal static class Migrate
 
         var users = Storage.Quote(usersName);
         var values = Storage.Quote(valuesName);
+        using var snapshot = source.BeginTransaction();
         using var usersCommand = Storage.Command(source, $"SELECT `id`, `steam` FROM {users}");
+        usersCommand.Transaction = snapshot;
         using var userRows = usersCommand.ExecuteReader();
         if (!userRows.Read())
             return;
@@ -26,6 +28,10 @@ internal static class Migrate
             throw new InvalidOperationException("PlayerSettings migration requires transactional InnoDB tables");
 
         using var transaction = target.BeginTransaction();
+        using var existingValues = Storage.Command(target, $"SELECT 1 FROM {values} LIMIT 1");
+        existingValues.Transaction = transaction;
+        if (existingValues.ExecuteScalar() is not null)
+            throw new InvalidOperationException("PlayerSettings migration requires an empty destination values table");
         do
         {
             using var insert = Storage.Command(target,
@@ -38,6 +44,7 @@ internal static class Migrate
         userRows.Close();
 
         using var valuesCommand = Storage.Command(source, $"SELECT `user_id`, `param`, `value` FROM {values}");
+        valuesCommand.Transaction = snapshot;
         using var valueRows = valuesCommand.ExecuteReader();
         while (valueRows.Read())
         {
