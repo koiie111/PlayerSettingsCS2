@@ -1,102 +1,60 @@
-﻿using AnyBaseLib;
-using CounterStrikeSharp.API.Core;
-using Microsoft.Extensions.Logging;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
+using System.Data.Common;
 
-namespace PlayerSettings
+namespace PlayerSettings;
+
+internal static class Migrate
 {
-    internal static class Migrate
+    internal static void Copy(DbConnection source, DbConnection target, string usersName, string valuesName)
     {
-        static IAnyBase sqlite, mysql;
+        using var schema = Storage.Command(source,
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = @name COLLATE NOCASE", ("@name", usersName));
+        if (schema.ExecuteScalar() is null)
+            return;
 
-        internal static void Init(IAnyBase mysql)
+        var users = Storage.Quote(usersName);
+        var values = Storage.Quote(valuesName);
+        using var snapshot = source.BeginTransaction();
+        using var usersCommand = Storage.Command(source, $"SELECT `id`, `steam` FROM {users}");
+        usersCommand.Transaction = snapshot;
+        using var userRows = usersCommand.ExecuteReader();
+        if (!userRows.Read())
+            return;
+
+        using var engines = Storage.Command(target,
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() " +
+            "AND table_name IN (@users, @values) AND engine = 'InnoDB'",
+            ("@users", usersName), ("@values", valuesName));
+        if (Convert.ToInt32(engines.ExecuteScalar()) != 2)
+            throw new InvalidOperationException("PlayerSettings migration requires transactional InnoDB tables");
+
+        using var transaction = target.BeginTransaction();
+        using var existingValues = Storage.Command(target, $"SELECT 1 FROM {values} LIMIT 1");
+        existingValues.Transaction = transaction;
+        if (existingValues.ExecuteScalar() is not null)
+            throw new InvalidOperationException("PlayerSettings migration requires an empty destination values table");
+        do
         {
-            Migrate.mysql = mysql;
-            sqlite = CAnyBase.Base("sqlite");
-            sqlite.Set(AnyBaseLib.Bases.CommitMode.AutoCommit, Path.Combine(PlayerSettingsCore.plugin.ModuleDirectory, "settings"));
-            sqlite.Init();
+            using var insert = Storage.Command(target,
+                $"INSERT INTO {users} (`id`, `steam`) VALUES (@id, @steam)",
+                ("@id", userRows.GetInt64(0)), ("@steam", userRows.GetString(1)));
+            insert.Transaction = transaction;
+            insert.ExecuteNonQuery();
+        }
+        while (userRows.Read());
+        userRows.Close();
 
-            mysql.QueryAsync($"SELECT COUNT(*) FROM `{PlayerSettingsCore.plugin.Config.DatabaseParams.Table}users`", [], StartMigrate);
+        using var valuesCommand = Storage.Command(source, $"SELECT `user_id`, `param`, `value` FROM {values}");
+        valuesCommand.Transaction = snapshot;
+        using var valueRows = valuesCommand.ExecuteReader();
+        while (valueRows.Read())
+        {
+            using var insert = Storage.Command(target,
+                $"INSERT INTO {values} (`user_id`, `param`, `value`) VALUES (@id, @key, @value)",
+                ("@id", valueRows.GetValue(0)), ("@key", valueRows.GetString(1)), ("@value", valueRows.GetString(2)));
+            insert.Transaction = transaction;
+            insert.ExecuteNonQuery();
         }
 
-
-        private static void StartMigrate(List<List<string>> res)
-        {
-            if (res[0][0] == "0")
-                Task.Run(MigrateUsers);
-            else
-                Close();
-        }
-
-        private static void MigrateUsers()
-        {
-            var res = sqlite.Query($"SELECT `id`,`steam` FROM `{PlayerSettingsCore.plugin.Config.DatabaseParams.Table}users`", []);
-            if (res.Count == 0)
-            {
-                Console.WriteLine("Nothing to migrate [users]");
-                Close();
-            }
-            else
-            {
-                PlayerSettingsCore.plugin.Logger.LogInformation("Migrating users...");
-                var sql = "";
-                var args = new List<string>();
-                int count = 0;
-                foreach (var row in res)
-                {
-                    sql += "INSERT INTO `" + PlayerSettingsCore.plugin.Config.DatabaseParams.Table + "users` (`id`,`steam`) VALUES ({ARG}, '{ARG}'); ";
-                    args.Add(row[0]);
-                    args.Add(row[1]);
-                    count++;
-                    if (count % (res.Count / 10) == 0) PlayerSettingsCore.plugin.Logger.LogInformation($"Migrating... [{Math.Round((float)count / ((float)res.Count) * 100, MidpointRounding.ToPositiveInfinity)}%]");
-                }
-
-                mysql.QueryAsync(sql, args, (_) => PlayerSettingsCore.plugin.Logger.LogInformation("Migrated users!"), true);
-
-                MigrateSettings();
-            }
-        }
-
-        private static void MigrateSettings()
-        {
-            var res = sqlite.Query($"SELECT `user_id`,`param`,`value` FROM `{PlayerSettingsCore.plugin.Config.DatabaseParams.Table}values`", []);
-            if (res.Count > 0)
-            {
-                PlayerSettingsCore.plugin.Logger.LogInformation("Migrating settings...");
-                var sql = "";
-                var args = new List<string>();
-                int count = 0;
-                foreach (var row in res)
-                {
-                    sql += $"INSERT INTO `" + PlayerSettingsCore.plugin.Config.DatabaseParams.Table + "values` (`user_id`,`param`, `value`) VALUES ({ARG}, '{ARG}', '{ARG}'); ";
-                    args.Add(row[0]);
-                    args.Add(row[1]);
-                    args.Add(row[2]);
-                    count++;
-                    if(count % (res.Count/10) == 0) PlayerSettingsCore.plugin.Logger.LogInformation($"Migrating... [{Math.Round((float)count / ((float)res.Count) * 100, MidpointRounding.ToPositiveInfinity)}%]");
-                }
-
-                mysql.QueryAsync(sql, args, (_) =>
-                {
-                    PlayerSettingsCore.plugin.Logger.LogInformation("Migrated settings!");
-                    Close();
-                }, true);
-
-            }
-            else
-            {
-                Console.WriteLine("Nothing to migrate [values]");
-                Close();
-            }
-        }
-
-        private static void Close()
-        {
-            sqlite.Close();
-        }
+        transaction.Commit();
     }
 }

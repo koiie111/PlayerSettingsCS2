@@ -12,6 +12,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="PlayerSettings.Checks" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\PlayerSettingsApi\PlayerSettingsApi.csproj" />
   </ItemGroup>
 
