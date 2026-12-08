@@ -1,4 +1,5 @@
 using AnyBaseLib;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 using System.Data;
 using System.Data.Common;
@@ -9,7 +10,15 @@ namespace PlayerSettings;
 
 internal sealed class Storage
 {
-    private readonly record struct Operation(Action<DbConnection> Execute, Action? Failed = null);
+    private sealed class DatabaseUnavailableException() : Exception("Could not initialize PlayerSettings database");
+
+    private readonly record struct Operation(Action<DbConnection> Execute, Action? Failed = null,
+        CancellationToken Cancellation = default);
+
+    private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(1);
+    // Leave time for the process-exit handler to observe worker completion.
+    private static readonly TimeSpan ShutdownRetryWindow = TimeSpan.FromSeconds(4);
+    private readonly CancellationTokenSource _stopRetrying = new();
     private readonly Channel<Operation> _commands = Channel.CreateUnbounded<Operation>(
         new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
     private readonly DatabaseParams _config;
@@ -66,9 +75,15 @@ internal sealed class Storage
     }
 
     internal Task Completion { get; }
-    internal void Stop() => _commands.Writer.TryComplete();
 
-    internal void Load(ulong steamId, Action<Dictionary<string, string>?> completed)
+    internal void Stop()
+    {
+        if (_commands.Writer.TryComplete())
+            _stopRetrying.CancelAfter(ShutdownRetryWindow);
+    }
+
+    internal void Load(ulong steamId, Action<Dictionary<string, string>?> completed,
+        CancellationToken cancellation = default)
     {
         void Notify(Dictionary<string, string>? values)
         {
@@ -92,7 +107,7 @@ internal sealed class Storage
             while (rows.Read())
                 loaded[rows.GetString(0)] = rows.GetString(1);
             Notify(loaded);
-        }, () => Notify(null)));
+        }, () => Notify(null), cancellation));
     }
 
     internal void Save(ulong steamId, string key, string value)
@@ -127,34 +142,49 @@ internal sealed class Storage
             connection = TryOpenAndPrepare();
             await foreach (var command in _commands.Reader.ReadAllAsync().ConfigureAwait(false))
             {
-                try
+                bool retrying = false;
+                while (!command.Cancellation.IsCancellationRequested)
                 {
-                    connection ??= OpenAndPrepare();
                     try
                     {
+                        connection ??= OpenAndPrepare();
                         command.Execute(connection);
+                        break;
                     }
-                    catch (DbException ex) when (connection.State != ConnectionState.Open || ex.IsTransient)
+                    catch (Exception ex) when (IsRetryable(ex, connection))
                     {
-                        // A MySQL session can expire while the queue is idle. Replay this
-                        // idempotent operation before later writes are allowed through.
-                        _logger.LogWarning(ex, "Retrying PlayerSettings operation on a fresh connection");
-                        connection.Dispose();
+                        connection?.Dispose();
                         connection = null;
-                        connection = OpenAndPrepare();
-                        command.Execute(connection);
+                        if (_stopRetrying.IsCancellationRequested)
+                        {
+                            _logger.LogError(ex, "PlayerSettings stopped with pending storage operations because the database is unavailable");
+                            return;
+                        }
+
+                        if (!retrying)
+                        {
+                            _logger.LogWarning(ex, "PlayerSettings storage is unavailable; retrying the queued operation");
+                            retrying = true;
+                        }
+
+                        // Keep the operation ahead of later writes and reads until it succeeds.
+                        // A disconnected player can cancel a read without cancelling their writes.
+                        using var retry = CancellationTokenSource.CreateLinkedTokenSource(command.Cancellation, _stopRetrying.Token);
+                        try
+                        {
+                            await Task.Delay(RetryDelay, retry.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (retry.IsCancellationRequested)
+                        {
+                            // Recheck cancellation and allow a final attempt when shutting down.
+                        }
                     }
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "PlayerSettings storage operation failed");
-                    // Reopen on the next operation after a broken connection or failed initialization.
-                    if (connection is not null && connection.State != ConnectionState.Open)
+                    catch (Exception ex)
                     {
-                        connection.Dispose();
-                        connection = null;
+                        _logger.LogError(ex, "PlayerSettings storage operation failed");
+                        command.Failed?.Invoke();
+                        break;
                     }
-                    command.Failed?.Invoke();
                 }
             }
         }
@@ -164,6 +194,12 @@ internal sealed class Storage
         }
         finally
         {
+            _commands.Writer.TryComplete();
+            // Release queued callbacks even if consumers keep the API from this plugin instance.
+            while (_commands.Reader.TryRead(out _))
+            {
+            }
+
             try
             {
                 connection?.Dispose();
@@ -174,6 +210,15 @@ internal sealed class Storage
             }
         }
     }
+
+    private static bool IsRetryable(Exception error, DbConnection? connection) => error switch
+    {
+        DatabaseUnavailableException or TimeoutException => true,
+        // SQLITE_BUSY, SQLITE_LOCKED, SQLITE_IOERR and SQLITE_CANTOPEN.
+        SqliteException { SqliteErrorCode: 5 or 6 or 10 or 14 } => true,
+        DbException dbError => dbError.IsTransient || connection is { State: not ConnectionState.Open },
+        _ => false
+    };
 
     private DbConnection? TryOpenAndPrepare()
     {
@@ -318,7 +363,7 @@ internal sealed class Storage
         try
         {
             if (!driver.Init())
-                throw new InvalidOperationException("Could not initialize PlayerSettings database");
+                throw new DatabaseUnavailableException();
             return connection;
         }
         catch

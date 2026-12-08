@@ -34,6 +34,8 @@ internal sealed class SettingsApi(Storage storage, ILogger logger,
     internal void Stop(bool hotReload)
     {
         _active = false;
+        foreach (var session in _sessions.Values)
+            session.LoadCancellation.Cancel();
         _sessions.Clear();
         AppDomain.CurrentDomain.SetData(ActiveKey, null);
         if (hotReload)
@@ -81,10 +83,15 @@ internal sealed class SettingsApi(Storage storage, ILogger logger,
         if (getPlayer(slot)?.EntityHandle.Raw != rawHandle)
             return null;
 
+        session?.LoadCancellation.Cancel();
         return _sessions[slot] = new CPlayerSettings(rawHandle);
     }
 
-    internal void Disconnect(int slot) => _sessions.Remove(slot);
+    internal void Disconnect(int slot)
+    {
+        if (_sessions.Remove(slot, out var session))
+            session.LoadCancellation.Cancel();
+    }
 
     internal void Authorize(CCSPlayerController player, ulong steamId)
     {
@@ -97,11 +104,12 @@ internal sealed class SettingsApi(Storage storage, ILogger logger,
             storage.Save(steamId, entry.Key, entry.Value);
 
         var slot = player.Slot;
+        var cancellation = session.LoadCancellation.Token;
         storage.Load(steamId, values =>
         {
-            if (_active)
+            if (_active && !cancellation.IsCancellationRequested)
                 schedule(() => Publish(slot, session, values));
-        });
+        }, cancellation);
     }
 
     private void Publish(int slot, CPlayerSettings session, Dictionary<string, string>? values)
