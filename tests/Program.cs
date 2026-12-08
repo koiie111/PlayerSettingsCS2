@@ -7,6 +7,7 @@ using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
 using CounterStrikeSharp.API.Modules.Utils;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using MySqlConnector;
 using PlayerSettings;
@@ -18,7 +19,7 @@ try
 {
     var config = new DatabaseParams { Table = "qa_" };
     TestLifecycle(config, root.FullName);
-    Console.WriteLine("PASS SQLite, delayed load, slot reuse, hooks, reconnect and hot reload");
+    Console.WriteLine("PASS SQLite, delayed load, slot reuse, hooks, reconnect, hot reload and outage recovery");
     if (args.Length == 1)
     {
         TestMySql(args[0], root.FullName);
@@ -122,23 +123,69 @@ static void TestLifecycle(DatabaseParams config, string directory)
     Console.WriteLine(Scalar(fixture, "EXPLAIN QUERY PLAN SELECT id FROM qa_users WHERE steam='76561197960265729' ORDER BY id LIMIT 1", 3));
     Console.WriteLine(Scalar(fixture, "EXPLAIN QUERY PLAN SELECT param,value FROM qa_values WHERE user_id=77", 3));
 
+    var restored = Directory.CreateDirectory(Path.Combine(directory, "restored")).FullName;
+    using (var backup = new SqliteConnection("Data Source=" + Path.Combine(restored, "settings.sqlite") + ";Pooling=False"))
+    {
+        backup.Open();
+        fixture.BackupDatabase(backup);
+    }
+
     var unavailable = Path.Combine(directory, "unavailable");
-    var brokenStore = new Storage(config, unavailable, NullLogger.Instance);
-    var brokenApi = new SettingsApi(brokenStore, NullLogger.Instance, callbacks.Enqueue, _ => current);
+    var logger = new RetryLogger();
+    var departing = Player(2, 1);
+    var brokenStore = new Storage(config, unavailable, logger);
+    var brokenApi = new SettingsApi(brokenStore, NullLogger.Instance, callbacks.Enqueue,
+        slot => slot == current.Slot ? current : departing);
     brokenApi.Activate();
     var hookCount = 0;
     brokenApi.AddHook(_ => hookCount++);
     brokenApi.Authorize(current, Steam);
+    logger.Retrying.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+    Check(callbacks.IsEmpty, "failed initialization does not publish a load");
+    Check(brokenApi.GetPlayerSettingsValue(current, "legacy", "fallback") == "fallback", "default while unavailable");
+    brokenApi.SetPlayerSettingsValue(current, "menu", "first choice");
+    brokenApi.SetPlayerSettingsValue(current, "menu", "last choice");
+    brokenApi.Authorize(departing, Steam + 2);
+    brokenApi.Disconnect(departing.Slot);
+
+    Directory.Move(restored, unavailable);
     Take(callbacks)();
-    Check(hookCount == 0, "failed initialization is not a successful load");
-    Directory.CreateDirectory(unavailable);
-    brokenApi.Disconnect(current.Slot);
-    current = Player(1, 5);
-    brokenApi.Authorize(current, Steam);
-    Take(callbacks)();
-    Check(hookCount == 1, "next connection retries initialization");
+    Check(hookCount == 1, "current session loads automatically after recovery");
+    Check(brokenApi.GetPlayerSettingsValue(current, "legacy", "") == Literal, "stored value replaces fallback");
+    Check(brokenApi.GetPlayerSettingsValue(current, "menu", "") == "last choice", "load preserves edits during outage");
+    Check(Load(brokenStore, Steam)!["menu"] == "last choice", "recovery saves latest edit in queue order");
+    Check(callbacks.IsEmpty, "successful recovery publishes once");
     brokenApi.Stop(false);
-    brokenStore.Completion.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+    Finish(brokenStore);
+    using (var recoveredDb = new SqliteConnection("Data Source=" + Path.Combine(unavailable, "settings.sqlite")))
+    {
+        recoveredDb.Open();
+        Check(Convert.ToInt32(Scalar(recoveredDb, $"SELECT COUNT(*) FROM qa_users WHERE steam='{Steam + 2}'")) == 0,
+            "disconnected session does not load after recovery");
+    }
+
+    var unavailableWriter = Path.Combine(directory, "unavailable-writer");
+    var writerLogger = new RetryLogger();
+    var writer = new Storage(config, unavailableWriter, writerLogger);
+    writer.Save(Steam, "failed-write", "retry this value");
+    writerLogger.Retrying.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+    writer.Save(Steam, "menu", "first choice");
+    writer.Save(Steam, "menu", "last choice");
+    writer.Stop();
+    var nextWriter = new Storage(config, unavailableWriter, NullLogger.Instance);
+    Directory.CreateDirectory(unavailableWriter);
+    var recovered = Load(nextWriter, Steam)!;
+    Check(recovered["failed-write"] == "retry this value", "recovery replays the write that failed before reload");
+    Check(recovered["menu"] == "last choice", "recovery preserves order for repeated writes");
+    Finish(writer);
+    Finish(nextWriter);
+
+    var unavailableOnStop = Path.Combine(directory, "unavailable-on-stop");
+    var stopLogger = new RetryLogger();
+    var stoppingStore = new Storage(config, unavailableOnStop, stopLogger);
+    stoppingStore.Save(Steam, "menu", "cannot save");
+    stopLogger.Retrying.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+    Finish(stoppingStore);
 }
 
 static void TestMySql(string address, string root)
@@ -397,4 +444,19 @@ static void Check(bool success, string scenario)
 {
     if (!success)
         throw new InvalidOperationException(scenario);
+}
+
+sealed class RetryLogger : ILogger
+{
+    internal TaskCompletionSource Retrying { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+    public bool IsEnabled(LogLevel logLevel) => true;
+
+    public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+        Func<TState, Exception?, string> formatter)
+    {
+        if (logLevel == LogLevel.Warning && formatter(state, exception).Contains("retrying the queued operation"))
+            Retrying.TrySetResult();
+    }
 }

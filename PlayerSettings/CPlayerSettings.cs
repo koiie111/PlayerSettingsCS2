@@ -5,6 +5,7 @@ internal sealed class CPlayerSettings(uint entityHandle)
 {
     internal uint EntityHandle { get; } = entityHandle;
     internal ulong? SteamId { get; set; }
+    internal CancellationTokenSource LoadCancellation { get; } = new();
     private Dictionary<string, string> _values = new(StringComparer.Ordinal);
     private Dictionary<string, string>? _writesDuringLoad = new(StringComparer.Ordinal);
 
